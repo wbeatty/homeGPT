@@ -12,6 +12,7 @@
 
 #include "model.hpp"
 #include "loader.hpp"
+#include "threads.hpp"
 
 constexpr const char* file_name = "./model.safetensors";
 constexpr const char* timings_name = "./timings.csv";
@@ -58,7 +59,7 @@ static void log_timing(std::string label, size_t prompt_tokens,
     }
 }
 
-// usage: ./main [-n new_tokens] [-l label] token_id...
+// usage: ./main [-n new_tokens] [-l label] [-t threads] token_id...
 int main(int argc, char *argv[]) {
     size_t max_new = 20;
     std::string label = "unlabeled";
@@ -68,6 +69,7 @@ int main(int argc, char *argv[]) {
         const std::string arg = argv[i];
         if (arg == "-n" && i + 1 < argc) max_new = std::stoul(argv[++i]);
         else if (arg == "-l" && i + 1 < argc) label = argv[++i];
+        else if (arg == "-t" && i + 1 < argc) set_num_threads(std::stoul(argv[++i]));
         else tokens.push_back(std::stoul(arg));
     }
 
@@ -89,8 +91,10 @@ int main(int argc, char *argv[]) {
     // madvise
     ld.prep();
 
-    // generate: run the model, append the most likely next token, repeat
+    // generate: run the model, append the most likely next token, repeat.
+    // the first pass takes the whole prompt, then the KV cache lets us pass only the new token
     const size_t prompt_tokens = tokens.size();
+    std::vector<size_t> new_tokens = tokens;
     std::vector<double> token_ms;    // how long each new token took
     token_ms.reserve(max_new);
 
@@ -99,10 +103,11 @@ int main(int argc, char *argv[]) {
     while (token_ms.size() < max_new) {
         const Clock::time_point token_start = Clock::now();
 
-        model->forward(tokens, st);
+        model->forward(new_tokens, st);
 
         const size_t next = std::max_element(st.logits.begin(), st.logits.end()) - st.logits.begin();
         tokens.push_back(next);
+        new_tokens = {next};
         token_ms.push_back(ms_since(token_start));
 
         if (next == END_OF_TEXT || tokens.size() > MAX_TOKENS) break;

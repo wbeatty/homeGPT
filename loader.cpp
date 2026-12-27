@@ -1,4 +1,5 @@
 #include "loader.hpp"
+#include "threads.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -99,6 +100,23 @@ Tensor Loader::get_tensor(const std::string& name) {
     return Tensor{data, shape};
 }
 
+// Point t at a transposed copy of itself, owned by the model.
+static void transpose(Tensor& t, Model& model) {
+    const size_t rows = t.shape[0];
+    const size_t cols = t.shape[1];
+    std::vector<float> copy(rows * cols);
+
+    // each thread fills 32 rows of the copy at a time
+    parallel_for(cols, 32, [&](size_t start, size_t end) {
+        for (size_t i = 0; i < rows; ++i) {
+            for (size_t j = start; j < end; ++j) copy[j * rows + i] = t.data[i * cols + j];
+        }
+    });
+
+    t = Tensor{copy.data(), {cols, rows}};
+    model.transposed.push_back(std::move(copy));    // moving keeps the same memory
+}
+
 std::unique_ptr<Model> Loader::model(int n_layers) {
 
     std::unique_ptr<Model> model = std::make_unique<Model>();
@@ -140,6 +158,11 @@ std::unique_ptr<Model> Loader::model(int n_layers) {
         for (const auto& [suffix, field] : block_tensors) {
             block.*field = get_tensor(prefix + suffix);
         }
+
+        transpose(block.c_attn_weight, *model);
+        transpose(block.attn_proj_weight, *model);
+        transpose(block.mlp_fc_weight, *model);
+        transpose(block.mlp_proj_weight, *model);
     }
 
     // load final layernorm

@@ -1,4 +1,5 @@
 #include "model.hpp"
+#include "threads.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -6,42 +7,61 @@
 #include <numbers>
 #include <stdexcept>
 
+// The compiler can't reorder float additions, so with a single running sum it has to
+// add one number at a time. Keeping 16 separate sums lets it use SIMD, which does
+// several at once.
 float dot(const float* a, const float* b, int n) {
+    constexpr int LANES = 16;
+    float sums[LANES] = {};
+
+    int i = 0;
+    for (; i + LANES <= n; i += LANES) {
+        for (int lane = 0; lane < LANES; ++lane) sums[lane] += a[i + lane] * b[i + lane];
+    }
+
     float sum = 0.0f;
-    for (int i = 0; i < n; ++i) sum += a[i] * b[i];
+    for (int lane = 0; lane < LANES; ++lane) sum += sums[lane];
+
+    // leftovers when n isn't a multiple of 16
+    for (; i < n; ++i) sum += a[i] * b[i];
     return sum;
 }
 
-void Model::forward(const std::vector<size_t>& tokens, State& st) const {
-    embed(tokens, st);
+void Model::forward(const std::vector<size_t>& new_tokens, State& st) const {
+    embed(new_tokens, st);
 
-    for (const Block& block : blocks) {
-        attention(block, st);
-        mlp(block, st);
+    for (size_t layer = 0; layer < blocks.size(); ++layer) {
+        attention(blocks[layer], layer, st);
+        mlp(blocks[layer], st);
     }
 
     compute_logits(st);
+
+    // every layer has now cached these tokens
+    st.cached += st.T;
 }
 
-void Model::embed(const std::vector<size_t>& tokens, State& st) const {
-    if (tokens.empty()) { throw std::runtime_error("[MODEL] ERROR: NO TOKENS"); }
-    if (tokens.size() > MAX_TOKENS) { throw std::runtime_error("[MODEL] ERROR: TOO MANY TOKENS"); }
+void Model::embed(const std::vector<size_t>& new_tokens, State& st) const {
+    if (new_tokens.empty()) { throw std::runtime_error("[MODEL] ERROR: NO TOKENS"); }
+    if (st.cached + new_tokens.size() > MAX_TOKENS) { throw std::runtime_error("[MODEL] ERROR: TOO MANY TOKENS"); }
 
-    for (size_t pos = 0; pos < tokens.size(); ++pos) {
-        if (tokens[pos] >= wte.shape[0]) { throw std::runtime_error("[MODEL] ERROR: INVALID TOKEN ID"); }
+    for (size_t i = 0; i < new_tokens.size(); ++i) {
+        if (new_tokens[i] >= wte.shape[0]) { throw std::runtime_error("[MODEL] ERROR: INVALID TOKEN ID"); }
 
-        const float* token_row = wte.data + tokens[pos] * INPUT_SIZE;
-        const float* pos_row = wpe.data + pos * INPUT_SIZE;
-        float* x_row = st.x.data() + pos * INPUT_SIZE;
+        const float* token_row = wte.data + new_tokens[i] * INPUT_SIZE;
+        const float* pos_row = wpe.data + (st.cached + i) * INPUT_SIZE;
+        float* x_row = st.x.data() + i * INPUT_SIZE;
 
         for (size_t j = 0; j < INPUT_SIZE; ++j) x_row[j] = token_row[j] + pos_row[j];
     }
 
-    st.T = tokens.size();
+    st.T = new_tokens.size();
 }
 
-void Model::attention(const Block& block, State& st) {
+void Model::attention(const Block& block, size_t layer, State& st) {
+    assert(layer < NUM_LAYERS);
     const size_t T = st.T;
+    const size_t cached = st.cached;
 
     // views of the rows in use
     Tensor x{st.x.data(), {T, INPUT_SIZE}};
@@ -51,34 +71,46 @@ void Model::attention(const Block& block, State& st) {
 
     layernorm(x, block.ln_1_weight, block.ln_1_bias, tmp);
 
-    // one multiply makes the query, key and value for every token
+    // one multiply makes the query, key and value for every new token
     matmul(tmp, block.c_attn_weight, qkv);
     add_bias(qkv, block.c_attn_bias);
+
+    // add the new keys and values to this layer's cache, after the earlier tokens
+    float* k_layer = st.k_cache.data() + layer * MAX_TOKENS * INPUT_SIZE;
+    float* v_layer = st.v_cache.data() + layer * MAX_TOKENS * INPUT_SIZE;
+
+    for (size_t i = 0; i < T; ++i) {
+        const float* k_new = qkv.data + i * 3 * INPUT_SIZE + INPUT_SIZE;
+        const float* v_new = k_new + INPUT_SIZE;
+        std::copy(k_new, k_new + INPUT_SIZE, k_layer + (cached + i) * INPUT_SIZE);
+        std::copy(v_new, v_new + INPUT_SIZE, v_layer + (cached + i) * INPUT_SIZE);
+    }
 
     std::fill(attn_out.data, attn_out.data + T * INPUT_SIZE, 0.0f);
 
     const float scale = 1.0f / std::sqrt(static_cast<float>(HEAD_SIZE));
-    std::vector<float> scores(T);
+    std::vector<float> scores(cached + T);
 
     // each head works on its own 64-wide slice of the query, key, value and output
     for (size_t h = 0; h < NUM_HEADS; ++h) {
         const float* q = qkv.data + h * HEAD_SIZE;
-        const float* k = q + INPUT_SIZE;
-        const float* v = k + INPUT_SIZE;
+        const float* k = k_layer + h * HEAD_SIZE;
+        const float* v = v_layer + h * HEAD_SIZE;
 
         for (size_t i = 0; i < T; ++i) {
             const float* q_row = q + i * 3 * INPUT_SIZE;
             float* out_row = attn_out.data + i * INPUT_SIZE + h * HEAD_SIZE;
 
-            // causal mask: token i only looks at itself and earlier tokens (j <= i)
-            for (size_t j = 0; j <= i; ++j) {
-                scores[j] = dot(q_row, k + j * 3 * INPUT_SIZE, HEAD_SIZE) * scale;
+            // causal mask: a token only looks at itself and earlier tokens, cached or new
+            const size_t visible = cached + i + 1;
+            for (size_t j = 0; j < visible; ++j) {
+                scores[j] = dot(q_row, k + j * INPUT_SIZE, HEAD_SIZE) * scale;
             }
-            softmax(scores.data(), i + 1);
+            softmax(scores.data(), visible);
 
             // weighted sum of the values
-            for (size_t j = 0; j <= i; ++j) {
-                const float* v_row = v + j * 3 * INPUT_SIZE;
+            for (size_t j = 0; j < visible; ++j) {
+                const float* v_row = v + j * INPUT_SIZE;
                 for (size_t d = 0; d < HEAD_SIZE; ++d) out_row[d] += scores[j] * v_row[d];
             }
         }
@@ -118,11 +150,11 @@ void Model::compute_logits(State& st) const {
     Tensor x{st.x.data(), {st.T, INPUT_SIZE}};
     layernorm(x, ln_f_weight, ln_f_bias, x);
 
-    // GPT-2 reuses the token embeddings as its output layer
-    const float* last_row = x.data + (st.T - 1) * INPUT_SIZE;
-    for (size_t i = 0; i < VOCAB_SIZE; ++i) {
-        st.logits[i] = dot(last_row, wte.data + i * INPUT_SIZE, INPUT_SIZE);
-    }
+    // GPT-2 reuses the token embeddings as its output layer. wte is [vocab, 768],
+    // which is already the transposed layout matmul wants
+    Tensor last_row{x.data + (st.T - 1) * INPUT_SIZE, {1, INPUT_SIZE}};
+    Tensor logits{st.logits.data(), {1, VOCAB_SIZE}};
+    matmul(last_row, wte, logits);
 }
 
 void Model::layernorm(const Tensor& in, const Tensor& weight, const Tensor& bias, Tensor& out) {
@@ -191,31 +223,21 @@ void Model::add_bias(Tensor& t, const Tensor& bias) {
     }
 }
 
-// Data is row-major (last index is contiguous in memory), so each index is
-// scaled by the product of the dimensions after it.
-
-void Model::matmul(const Tensor& a, const Tensor& b, Tensor& out) {
-    assert(a.shape.size() == 2 && b.shape.size() == 2 && out.shape.size() == 2);
-    assert(a.shape[1] == b.shape[0]);
-    assert(out.shape[0] == a.shape[0] && out.shape[1] == b.shape[1]);
+void Model::matmul(const Tensor& a, const Tensor& b_t, Tensor& out) {
+    assert(a.shape.size() == 2 && b_t.shape.size() == 2 && out.shape.size() == 2);
+    assert(a.shape[1] == b_t.shape[1]);
+    assert(out.shape[0] == a.shape[0] && out.shape[1] == b_t.shape[0]);
 
     const size_t n = a.shape[0];
     const size_t m = a.shape[1];
-    const size_t p = b.shape[1];
+    const size_t p = b_t.shape[0];
 
-    std::fill(out.data, out.data + n * p, 0.0f);
-
-    // i-k-j order: the inner loop walks along a row of b and a row of out, so
-    // memory is read in order instead of jumping a whole row on every step
-    for (size_t i = 0; i < n; ++i) {
-        const float* a_row = a.data + i * m;
-        float* out_row = out.data + i * p;
-
-        for (size_t k = 0; k < m; ++k) {
-            const float a_ik = a_row[k];
-            const float* b_row = b.data + k * p;
-
-            for (size_t j = 0; j < p; ++j) out_row[j] += a_ik * b_row[j];
+    // each thread takes 32 output columns at a time. no two threads write the same
+    // output, so they don't need to coordinate
+    parallel_for(p, 32, [&](size_t start, size_t end) {
+        for (size_t j = start; j < end; ++j) {
+            const float* b_row = b_t.data + j * m;
+            for (size_t i = 0; i < n; ++i) out.data[i * p + j] = dot(a.data + i * m, b_row, m);
         }
-    }
+    });
 }

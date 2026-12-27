@@ -18,10 +18,17 @@ LAYERS, HEADS, WIDTH, VOCAB = 12, 12, 768, 50257
 # a value passes if |cpp - numpy| <= ATOL + RTOL * |numpy|
 ATOL, RTOL = 1e-3, 1e-4
 
-PROMPTS = {
-    "one token": [15496],
-    "The capital of France is": [464, 3139, 286, 4881, 318],
-    "64 mixed tokens": [(i * 7919 + 13) % VOCAB for i in range(64)],
+FRANCE = [464, 3139, 286, 4881, 318]
+MIXED = [(i * 7919 + 13) % VOCAB for i in range(64)]
+
+# name: (tokens, how many go in together before the rest go one at a time)
+# the NumPy version has no cache, so the cached cases check the cache gives the same answer
+CASES = {
+    "one token": ([15496], 1),
+    "The capital of France is": (FRANCE, 5),
+    "The capital of France is, cached": (FRANCE, 1),
+    "64 mixed tokens": (MIXED, 64),
+    "64 mixed tokens, last 44 cached": (MIXED, 20),
 }
 
 
@@ -81,20 +88,20 @@ def numpy_layers(tokens, w):
     yield "logits (forward)", logits
 
 
-def cpp_output(tokens):
+def cpp_output(tokens, prompt_size):
     with tempfile.TemporaryDirectory() as folder:
         path = os.path.join(folder, "layers.bin")
-        subprocess.run(["./dump_layers", path, *map(str, tokens)], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["./dump_layers", path, str(prompt_size), *map(str, tokens)], check=True, stdout=subprocess.DEVNULL)
         return np.fromfile(path, dtype="<f4")
 
 
 def main():
     w = load_weights()
     failed = 0
-    for prompt, tokens in PROMPTS.items():
-        print(f"\n{prompt} ({len(tokens)} tokens)")
+    for case, (tokens, prompt_size) in CASES.items():
+        print(f"\n{case} ({len(tokens)} tokens)")
         print(f"  {'layer':<20}{'max diff':>10}{'max value':>11}")
-        cpp, pos = cpp_output(tokens), 0
+        cpp, pos = cpp_output(tokens, prompt_size), 0
         for name, want in numpy_layers(tokens, w):
             got = cpp[pos : pos + want.size].reshape(want.shape)
             pos += want.size

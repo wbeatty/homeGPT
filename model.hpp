@@ -8,6 +8,7 @@ constexpr size_t INPUT_SIZE = 768;
 constexpr size_t HIDDEN_SIZE = 4 * INPUT_SIZE;    // 3072
 constexpr size_t MAX_TOKENS = 1024;
 constexpr size_t VOCAB_SIZE = 50257;
+constexpr size_t NUM_LAYERS = 12;
 constexpr size_t NUM_HEADS = 12;
 constexpr size_t HEAD_SIZE = INPUT_SIZE / NUM_HEADS;    // 64
 
@@ -16,6 +17,8 @@ struct Tensor {
     std::vector<size_t> shape;
 };
 
+// The c_attn, proj and fc weights are stored transposed, as [outputs, inputs], which
+// is what matmul needs. The file has them as [inputs, outputs].
 struct Block {
     Tensor ln_1_weight, ln_1_bias;
     Tensor c_attn_weight, c_attn_bias;
@@ -26,7 +29,13 @@ struct Block {
 };
 
 struct State {
-    size_t T = 0;                // tokens so far
+    size_t T = 0;                // tokens in this pass, the rows of x in use
+    size_t cached = 0;           // tokens from earlier passes, already in the KV cache
+
+    // [12, 1024, 768]  KV cache: every token's key and value, for each layer
+    std::vector<float> k_cache = std::vector<float>(NUM_LAYERS * MAX_TOKENS * INPUT_SIZE);
+    std::vector<float> v_cache = std::vector<float>(NUM_LAYERS * MAX_TOKENS * INPUT_SIZE);
+
     // [1024, 768]   main data, updated in place. allocated once at full size
     std::vector<float> x = std::vector<float>(MAX_TOKENS * INPUT_SIZE);
     // [1024, 2304]  c_attn output, each row is query | key | value
@@ -49,20 +58,26 @@ struct Model {
     std::vector<Block> blocks;
     Tensor ln_f_weight, ln_f_bias;
 
+    // owns the transposed weights that the blocks point to
+    std::vector<std::vector<float>> transposed;
+
     Model() = default;
     Model(const Model&) = delete;
     Model& operator=(const Model&) = delete;
     ~Model() = default;
 
-    // Run the whole model on tokens. Afterwards st.logits scores the next token.
-    void forward(const std::vector<size_t>& tokens, State& st) const;
+    // Run the model on new_tokens, which continue the text already in st's cache.
+    // Pass the whole prompt first, then only each new token. Use a new State for a
+    // new text. Afterwards st.logits scores the next token.
+    void forward(const std::vector<size_t>& new_tokens, State& st) const;
 
-    // Fill st.x with one row per token (token embedding + position embedding)
-    // and set st.T. The blocks overwrite x, so pass the full token list each time.
-    void embed(const std::vector<size_t>& tokens, State& st) const;
+    // Fill st.x with one row per new token (token embedding + position embedding)
+    // and set st.T. Positions carry on from the tokens already cached.
+    void embed(const std::vector<size_t>& new_tokens, State& st) const;
 
     // First half of a block: x = x + attention(layernorm(x))
-    static void attention(const Block& block, State& st);
+    // Adds the new keys and values to the cache, so it needs to know which layer it is.
+    static void attention(const Block& block, size_t layer, State& st);
 
     // Second half of a block: x = x + mlp(layernorm(x))
     static void mlp(const Block& block, State& st);
@@ -83,7 +98,9 @@ struct Model {
     // Add bias to every row of t, in place
     static void add_bias(Tensor& t, const Tensor& bias);
 
-    // out = a * b, for 2D tensors: [n, m] * [m, p] -> [n, p]
-    // The caller allocates out, and it must not share memory with a or b.
-    static void matmul(const Tensor& a, const Tensor& b, Tensor& out);
+    // out = a * b, where b is passed transposed: a is [n, m], b_t is [p, m], out is [n, p].
+    // Each output is then the dot product of a row of a and a row of b_t. The outputs
+    // are split over all the threads.
+    // The caller allocates out, and it must not share memory with a or b_t.
+    static void matmul(const Tensor& a, const Tensor& b_t, Tensor& out);
 };
