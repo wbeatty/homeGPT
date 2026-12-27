@@ -7,7 +7,7 @@
 #include <utility>
 #include <vector>
 
-#include "structure.hpp"
+#include "model.hpp"
 
 class Loader {
 private:
@@ -31,4 +31,6 @@ public:
     bool open_file();
     bool parse_file();
     std::unique_ptr<Model> model(int n_layers = 12);
+
+    void prep();
 };

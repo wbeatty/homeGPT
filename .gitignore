@@ -4,4 +4,8 @@ main
 .vscode/
 Makefile
 *.o
+.venv/
 .clangd
+dump_layers
+.DS_Store
+__pycache__/

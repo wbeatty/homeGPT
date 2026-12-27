@@ -22,7 +22,7 @@ bool Loader::open_file() {
 
     if (fd == -1) {
         perror("open");
-        std::cout << "[MODEL] ERROR: CAN'T OPEN FILE\n";
+        std::cout << "[LOADER] ERROR: CAN'T OPEN FILE\n";
         return false;
     }
 
@@ -31,7 +31,7 @@ bool Loader::open_file() {
     file_size = st.st_size;
 
     if (file_size == 0) {
-        std::cout << "[MODEL] ERROR: FILE EMPTY\n";
+        std::cout << "[LOADER] ERROR: FILE EMPTY\n";
         return false;
     }
 
@@ -41,7 +41,7 @@ bool Loader::open_file() {
     if (file_ptr == MAP_FAILED) {
         perror("mmap");
         close(fd);
-        std::cout << "[MODEL] ERROR: MAP FAILED\n";
+        std::cout << "[LOADER] ERROR: MAP FAILED\n";
         return false;
     }
 
@@ -107,6 +107,10 @@ std::unique_ptr<Model> Loader::model(int n_layers) {
         return model;
     }
 
+    // the Loader still owns this mapping, so it must outlive the Model
+    model->map = file_ptr;
+    model->size = file_size;
+
     // load embeddings
     model->wte = get_tensor("wte.weight");
     model->wpe = get_tensor("wpe.weight");
@@ -146,3 +150,5 @@ std::unique_ptr<Model> Loader::model(int n_layers) {
 
     return model;
 }
+
+void Loader::prep() { madvise(file_ptr, file_size, MADV_WILLNEED); }
