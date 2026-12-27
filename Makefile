@@ -30,6 +30,10 @@ bench: main
 plot:
 	python3 plot_timings.py
 
+# histogram of each stage's time, for the newest label or LABEL=name
+plot-stages:
+	python3 plot_stages.py $(if $(filter-out unlabeled,$(LABEL)),"$(LABEL)")
+
 # compare every layer with the NumPy version (needs a python3 with numpy)
 dump_layers: dump_layers.o loader.o model.o threads.o
 	$(CXX) $(CXXFLAGS) $^ -o $@
@@ -40,4 +44,4 @@ test: dump_layers
 clean:
 	rm -f main dump_layers dump_layers.o $(OBJS)
 
-.PHONY: run bench plot test clean
+.PHONY: run bench plot plot-stages test clean

@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <ctime>
@@ -17,6 +18,7 @@
 constexpr const char* file_name = "./model.safetensors";
 constexpr const char* timings_name = "./timings.csv";
 constexpr const char* token_timings_name = "./token_timings.csv";
+constexpr const char* stage_timings_name = "./stage_timings.csv";
 constexpr size_t END_OF_TEXT = 50256;
 
 using Clock = std::chrono::steady_clock;
@@ -35,9 +37,11 @@ static std::ofstream open_csv(const char* name, const char* header) {
 }
 
 // save this run so it can be compared as we optimize:
-// one row for the run in timings.csv, and one row per new token in token_timings.csv
+// one row for the run in timings.csv, one row per new token in token_timings.csv, and
+// one row per stage of each token in stage_timings.csv
 static void log_timing(std::string label, size_t prompt_tokens,
-                       const std::vector<double>& token_ms, double total_ms) {
+                       const std::vector<double>& token_ms,
+                       const std::vector<std::array<double, NUM_STAGES>>& stage_ms, double total_ms) {
     const size_t new_tokens = token_ms.size();
 
     char time_str[32];
@@ -56,6 +60,22 @@ static void log_timing(std::string label, size_t prompt_tokens,
     for (size_t i = 0; i < new_tokens; ++i) {
         per_token << time_str << ',' << label << ',' << prompt_tokens << ',' << new_tokens << ','
                   << i << ',' << token_ms[i] << '\n';
+    }
+
+    std::ofstream per_stage = open_csv(stage_timings_name,
+        "time,label,prompt_tokens,new_tokens,token_index,stage,ms");
+    for (size_t i = 0; i < new_tokens; ++i) {
+        const auto write_row = [&](const char* stage, double ms) {
+            per_stage << time_str << ',' << label << ',' << prompt_tokens << ',' << new_tokens << ','
+                      << i << ',' << stage << ',' << ms << '\n';
+        };
+
+        double other = token_ms[i];
+        for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
+            write_row(STAGE_NAMES[stage], stage_ms[i][stage]);
+            other -= stage_ms[i][stage];
+        }
+        write_row("other", other);
     }
 }
 
@@ -97,6 +117,8 @@ int main(int argc, char *argv[]) {
     std::vector<size_t> new_tokens = tokens;
     std::vector<double> token_ms;    // how long each new token took
     token_ms.reserve(max_new);
+    std::vector<std::array<double, NUM_STAGES>> stage_ms;    // and how long each stage of it took
+    stage_ms.reserve(max_new);
 
     const Clock::time_point start = Clock::now();
 
@@ -109,6 +131,7 @@ int main(int argc, char *argv[]) {
         tokens.push_back(next);
         new_tokens = {next};
         token_ms.push_back(ms_since(token_start));
+        stage_ms.push_back(st.stage_ms);
 
         if (next == END_OF_TEXT || tokens.size() > MAX_TOKENS) break;
     }
@@ -122,7 +145,7 @@ int main(int argc, char *argv[]) {
     std::printf("[MAIN] INFERENCE: %.1f ms total | %.1f ms first token | %.1f ms/token | %zu prompt + %zu new tokens\n",
                 total_ms, token_ms[0], total_ms / token_ms.size(), prompt_tokens, token_ms.size());
 
-    log_timing(label, prompt_tokens, token_ms, total_ms);
+    log_timing(label, prompt_tokens, token_ms, stage_ms, total_ms);
 
     return 0;
 }

@@ -28,6 +28,8 @@ float dot(const float* a, const float* b, int n) {
 }
 
 void Model::forward(const std::vector<size_t>& new_tokens, State& st) const {
+    st.stage_ms.fill(0.0);
+
     embed(new_tokens, st);
 
     for (size_t layer = 0; layer < blocks.size(); ++layer) {
@@ -72,7 +74,10 @@ void Model::attention(const Block& block, size_t layer, State& st) {
     layernorm(x, block.ln_1_weight, block.ln_1_bias, tmp);
 
     // one multiply makes the query, key and value for every new token
-    matmul(tmp, block.c_attn_weight, qkv);
+    {
+        StageTimer timer(st, ATTN_MATMUL);
+        matmul(tmp, block.c_attn_weight, qkv);
+    }
     add_bias(qkv, block.c_attn_bias);
 
     // add the new keys and values to this layer's cache, after the earlier tokens
@@ -91,33 +96,40 @@ void Model::attention(const Block& block, size_t layer, State& st) {
     const float scale = 1.0f / std::sqrt(static_cast<float>(HEAD_SIZE));
     std::vector<float> scores(cached + T);
 
-    // each head works on its own 64-wide slice of the query, key, value and output
-    for (size_t h = 0; h < NUM_HEADS; ++h) {
-        const float* q = qkv.data + h * HEAD_SIZE;
-        const float* k = k_layer + h * HEAD_SIZE;
-        const float* v = v_layer + h * HEAD_SIZE;
+    {
+        StageTimer timer(st, ATTN_HEADS);
 
-        for (size_t i = 0; i < T; ++i) {
-            const float* q_row = q + i * 3 * INPUT_SIZE;
-            float* out_row = attn_out.data + i * INPUT_SIZE + h * HEAD_SIZE;
+        // each head works on its own 64-wide slice of the query, key, value and output
+        for (size_t h = 0; h < NUM_HEADS; ++h) {
+            const float* q = qkv.data + h * HEAD_SIZE;
+            const float* k = k_layer + h * HEAD_SIZE;
+            const float* v = v_layer + h * HEAD_SIZE;
 
-            // causal mask: a token only looks at itself and earlier tokens, cached or new
-            const size_t visible = cached + i + 1;
-            for (size_t j = 0; j < visible; ++j) {
-                scores[j] = dot(q_row, k + j * INPUT_SIZE, HEAD_SIZE) * scale;
-            }
-            softmax(scores.data(), visible);
+            for (size_t i = 0; i < T; ++i) {
+                const float* q_row = q + i * 3 * INPUT_SIZE;
+                float* out_row = attn_out.data + i * INPUT_SIZE + h * HEAD_SIZE;
 
-            // weighted sum of the values
-            for (size_t j = 0; j < visible; ++j) {
-                const float* v_row = v + j * INPUT_SIZE;
-                for (size_t d = 0; d < HEAD_SIZE; ++d) out_row[d] += scores[j] * v_row[d];
+                // causal mask: a token only looks at itself and earlier tokens, cached or new
+                const size_t visible = cached + i + 1;
+                for (size_t j = 0; j < visible; ++j) {
+                    scores[j] = dot(q_row, k + j * INPUT_SIZE, HEAD_SIZE) * scale;
+                }
+                softmax(scores.data(), visible);
+
+                // weighted sum of the values
+                for (size_t j = 0; j < visible; ++j) {
+                    const float* v_row = v + j * INPUT_SIZE;
+                    for (size_t d = 0; d < HEAD_SIZE; ++d) out_row[d] += scores[j] * v_row[d];
+                }
             }
         }
     }
 
     // mix the heads back together, then add to x
-    matmul(attn_out, block.attn_proj_weight, tmp);
+    {
+        StageTimer timer(st, ATTN_MATMUL);
+        matmul(attn_out, block.attn_proj_weight, tmp);
+    }
     add_bias(tmp, block.attn_proj_bias);
 
     for (size_t i = 0; i < T * INPUT_SIZE; ++i) x.data[i] += tmp.data[i];
@@ -134,13 +146,22 @@ void Model::mlp(const Block& block, State& st) {
     layernorm(x, block.ln_2_weight, block.ln_2_bias, tmp);
 
     // expand 768 -> 3072
-    matmul(tmp, block.mlp_fc_weight, hidden);
+    {
+        StageTimer timer(st, MLP_MATMUL);
+        matmul(tmp, block.mlp_fc_weight, hidden);
+    }
     add_bias(hidden, block.mlp_fc_bias);
 
-    gelu(hidden.data, T * HIDDEN_SIZE);
+    {
+        StageTimer timer(st, GELU);
+        gelu(hidden.data, T * HIDDEN_SIZE);
+    }
 
     // back down 3072 -> 768, then add to x
-    matmul(hidden, block.mlp_proj_weight, tmp);
+    {
+        StageTimer timer(st, MLP_MATMUL);
+        matmul(hidden, block.mlp_proj_weight, tmp);
+    }
     add_bias(tmp, block.mlp_proj_bias);
 
     for (size_t i = 0; i < T * INPUT_SIZE; ++i) x.data[i] += tmp.data[i];
@@ -154,7 +175,10 @@ void Model::compute_logits(State& st) const {
     // which is already the transposed layout matmul wants
     Tensor last_row{x.data + (st.T - 1) * INPUT_SIZE, {1, INPUT_SIZE}};
     Tensor logits{st.logits.data(), {1, VOCAB_SIZE}};
-    matmul(last_row, wte, logits);
+    {
+        StageTimer timer(st, LOGITS);
+        matmul(last_row, wte, logits);
+    }
 }
 
 void Model::layernorm(const Tensor& in, const Tensor& weight, const Tensor& bias, Tensor& out) {

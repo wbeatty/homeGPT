@@ -45,6 +45,7 @@ make run PROMPT="The capital of France is" N=20
 | `make test` | Compare every layer with a NumPy version of GPT-2 |
 | `make bench LABEL=name` | Time a fixed workload: 5 prompt tokens, 100 new tokens |
 | `make plot` | Chart the benchmarks for each label |
+| `make plot-stages` | Chart where the time goes within each token |
 
 `run` and `bench` also take `THREADS=n`. The default is one thread per CPU core.
 

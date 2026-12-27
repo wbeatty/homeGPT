@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+#include <chrono>
 #include <cstddef>
 #include <sys/mman.h>
 #include <vector>
@@ -28,7 +30,15 @@ struct Block {
     Tensor mlp_proj_weight, mlp_proj_bias;
 };
 
+// The parts of a pass that get timed. Anything else (embedding, layernorm, adding
+// biases and residuals) is logged as "other".
+enum Stage { ATTN_MATMUL, ATTN_HEADS, MLP_MATMUL, GELU, LOGITS, NUM_STAGES };
+constexpr const char* STAGE_NAMES[NUM_STAGES] = {"attention matmul", "attention heads", "mlp matmul", "gelu", "logits"};
+
 struct State {
+    // time spent in each stage during the last forward(), summed over the layers
+    std::array<double, NUM_STAGES> stage_ms{};
+
     size_t T = 0;                // tokens in this pass, the rows of x in use
     size_t cached = 0;           // tokens from earlier passes, already in the KV cache
 
@@ -48,6 +58,18 @@ struct State {
     std::vector<float> tmp = std::vector<float>(MAX_TOKENS * INPUT_SIZE);
     // [50257]       score of each vocab token being next
     std::vector<float> logits = std::vector<float>(VOCAB_SIZE);
+};
+
+// Adds the time from its creation to the end of its scope to a stage.
+class StageTimer {
+private:
+    using Clock = std::chrono::steady_clock;
+    double& total;
+    Clock::time_point start = Clock::now();
+
+public:
+    StageTimer(State& st, Stage stage) : total(st.stage_ms[stage]) {}
+    ~StageTimer() { total += std::chrono::duration<double, std::milli>(Clock::now() - start).count(); }
 };
 
 struct Model {
