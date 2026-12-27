@@ -2,7 +2,6 @@ model.safetensors
 main.dSYM/
 main
 .vscode/
-Makefile
 *.o
 .venv/
 .clangd
