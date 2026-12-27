@@ -98,19 +98,25 @@ void Model::attention(const Block& block, size_t layer, State& st) {
     std::fill(attn_out.data, attn_out.data + T * INPUT_SIZE, 0.0f);
 
     const float scale = 1.0f / std::sqrt(static_cast<float>(HEAD_SIZE));
-    std::vector<float> scores(cached + T);
 
     {
         StageTimer timer(st, ATTN_HEADS);
 
-        // each head works on its own 64-wide slice of the query, key, value and output
-        for (size_t h = 0; h < NUM_HEADS; ++h) {
-            const float* q = qkv.data + h * HEAD_SIZE;
-            const float* k = k_layer + h * HEAD_SIZE;
-            const float* v = v_layer + h * HEAD_SIZE;
+        // Every head of every new token is its own task: they only read the cache, and each
+        // one writes its own 64-wide slice of the output.
+        // Later tokens look back at more text, so chunks are kept small enough for threads
+        // that finish early to take more.
+        const size_t chunk = std::max<size_t>(1, T / 8);
+        parallel_for(NUM_HEADS * T, chunk, [&](size_t start, size_t end) {
+            std::vector<float> scores(cached + T);
 
-            for (size_t i = 0; i < T; ++i) {
-                const float* q_row = q + i * 3 * INPUT_SIZE;
+            for (size_t task = start; task < end; ++task) {
+                const size_t h = task / T;
+                const size_t i = task % T;
+
+                const float* q_row = qkv.data + i * 3 * INPUT_SIZE + h * HEAD_SIZE;
+                const float* k = k_layer + h * HEAD_SIZE;
+                const float* v = v_layer + h * HEAD_SIZE;
                 float* out_row = attn_out.data + i * INPUT_SIZE + h * HEAD_SIZE;
 
                 // causal mask: a token only looks at itself and earlier tokens, cached or new
@@ -126,7 +132,7 @@ void Model::attention(const Block& block, size_t layer, State& st) {
                     for (size_t d = 0; d < HEAD_SIZE; ++d) out_row[d] += scores[j] * v_row[d];
                 }
             }
-        }
+        });
     }
 
     // mix the heads back together, then add to x
