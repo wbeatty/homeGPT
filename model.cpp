@@ -10,20 +10,24 @@
 // The compiler can't reorder float additions, so with a single running sum it has to
 // add one number at a time. Keeping 16 separate sums lets it use SIMD, which does
 // several at once.
-float dot(const float* a, const float* b, int n) {
+// b can be float or half. A half is converted to float as it's read, also with SIMD.
+template <typename T>
+static float dot(const float* a, const T* b, int n) {
     constexpr int LANES = 16;
     float sums[LANES] = {};
 
     int i = 0;
     for (; i + LANES <= n; i += LANES) {
-        for (int lane = 0; lane < LANES; ++lane) sums[lane] += a[i + lane] * b[i + lane];
+        for (int lane = 0; lane < LANES; ++lane) {
+            sums[lane] += a[i + lane] * static_cast<float>(b[i + lane]);
+        }
     }
 
     float sum = 0.0f;
     for (int lane = 0; lane < LANES; ++lane) sum += sums[lane];
 
     // leftovers when n isn't a multiple of 16
-    for (; i < n; ++i) sum += a[i] * b[i];
+    for (; i < n; ++i) sum += a[i] * static_cast<float>(b[i]);
     return sum;
 }
 
@@ -171,13 +175,12 @@ void Model::compute_logits(State& st) const {
     Tensor x{st.x.data(), {st.T, INPUT_SIZE}};
     layernorm(x, ln_f_weight, ln_f_bias, x);
 
-    // GPT-2 reuses the token embeddings as its output layer. wte is [vocab, 768],
-    // which is already the transposed layout matmul wants
+    // GPT-2 reuses the token embeddings as its output layer
     Tensor last_row{x.data + (st.T - 1) * INPUT_SIZE, {1, INPUT_SIZE}};
     Tensor logits{st.logits.data(), {1, VOCAB_SIZE}};
     {
         StageTimer timer(st, LOGITS);
-        matmul(last_row, wte, logits);
+        matmul(last_row, output_weight, logits);
     }
 }
 
@@ -247,7 +250,7 @@ void Model::add_bias(Tensor& t, const Tensor& bias) {
     }
 }
 
-void Model::matmul(const Tensor& a, const Tensor& b_t, Tensor& out) {
+void Model::matmul(const Tensor& a, const WeightMatrix& b_t, Tensor& out) {
     assert(a.shape.size() == 2 && b_t.shape.size() == 2 && out.shape.size() == 2);
     assert(a.shape[1] == b_t.shape[1]);
     assert(out.shape[0] == a.shape[0] && out.shape[1] == b_t.shape[0]);
@@ -260,7 +263,7 @@ void Model::matmul(const Tensor& a, const Tensor& b_t, Tensor& out) {
     // output, so they don't need to coordinate
     parallel_for(p, 32, [&](size_t start, size_t end) {
         for (size_t j = start; j < end; ++j) {
-            const float* b_row = b_t.data + j * m;
+            const half* b_row = b_t.data.data() + j * m;
             for (size_t i = 0; i < n; ++i) out.data[i * p + j] = dot(a.data + i * m, b_row, m);
         }
     });

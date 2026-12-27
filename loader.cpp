@@ -100,21 +100,31 @@ Tensor Loader::get_tensor(const std::string& name) {
     return Tensor{data, shape};
 }
 
-// Point t at a transposed copy of itself, owned by the model.
-static void transpose(Tensor& t, Model& model) {
+// Copy a tensor from the file into 16 bits, the way matmul wants it.
+// The file has most weights as [inputs, outputs], so those need transposing.
+static WeightMatrix to_weight_matrix(const Tensor& t, bool transpose) {
     const size_t rows = t.shape[0];
     const size_t cols = t.shape[1];
-    std::vector<float> copy(rows * cols);
 
-    // each thread fills 32 rows of the copy at a time
+    WeightMatrix out;
+    out.data.resize(rows * cols);
+
+    if (!transpose) {
+        out.shape = {rows, cols};
+        parallel_for(rows * cols, 65536, [&](size_t start, size_t end) {
+            for (size_t i = start; i < end; ++i) out.data[i] = static_cast<half>(t.data[i]);
+        });
+        return out;
+    }
+
+    out.shape = {cols, rows};
+    // each thread fills 32 rows of the result at a time
     parallel_for(cols, 32, [&](size_t start, size_t end) {
         for (size_t i = 0; i < rows; ++i) {
-            for (size_t j = start; j < end; ++j) copy[j * rows + i] = t.data[i * cols + j];
+            for (size_t j = start; j < end; ++j) out.data[j * rows + i] = static_cast<half>(t.data[i * cols + j]);
         }
     });
-
-    t = Tensor{copy.data(), {cols, rows}};
-    model.transposed.push_back(std::move(copy));    // moving keeps the same memory
+    return out;
 }
 
 std::unique_ptr<Model> Loader::model(int n_layers) {
@@ -132,21 +142,26 @@ std::unique_ptr<Model> Loader::model(int n_layers) {
     // load embeddings
     model->wte = get_tensor("wte.weight");
     model->wpe = get_tensor("wpe.weight");
+    model->output_weight = to_weight_matrix(model->wte, false);    // already [outputs, inputs]
 
     // suffix of "h.{i}.<suffix>" paired with the Block field it fills
     static const std::pair<const char*, Tensor Block::*> block_tensors[] = {
         {"ln_1.weight",          &Block::ln_1_weight},
         {"ln_1.bias",            &Block::ln_1_bias},
-        {"attn.c_attn.weight",   &Block::c_attn_weight},
         {"attn.c_attn.bias",     &Block::c_attn_bias},
-        {"attn.c_proj.weight",   &Block::attn_proj_weight},
         {"attn.c_proj.bias",     &Block::attn_proj_bias},
         {"ln_2.weight",          &Block::ln_2_weight},
         {"ln_2.bias",            &Block::ln_2_bias},
-        {"mlp.c_fc.weight",      &Block::mlp_fc_weight},
         {"mlp.c_fc.bias",        &Block::mlp_fc_bias},
-        {"mlp.c_proj.weight",    &Block::mlp_proj_weight},
         {"mlp.c_proj.bias",      &Block::mlp_proj_bias},
+    };
+
+    // the same, for the weights that go through matmul
+    static const std::pair<const char*, WeightMatrix Block::*> block_matrices[] = {
+        {"attn.c_attn.weight",   &Block::c_attn_weight},
+        {"attn.c_proj.weight",   &Block::attn_proj_weight},
+        {"mlp.c_fc.weight",      &Block::mlp_fc_weight},
+        {"mlp.c_proj.weight",    &Block::mlp_proj_weight},
     };
 
     model->blocks.resize(n_layers);
@@ -159,10 +174,9 @@ std::unique_ptr<Model> Loader::model(int n_layers) {
             block.*field = get_tensor(prefix + suffix);
         }
 
-        transpose(block.c_attn_weight, *model);
-        transpose(block.attn_proj_weight, *model);
-        transpose(block.mlp_fc_weight, *model);
-        transpose(block.mlp_proj_weight, *model);
+        for (const auto& [suffix, field] : block_matrices) {
+            block.*field = to_weight_matrix(get_tensor(prefix + suffix), true);
+        }
     }
 
     // load final layernorm

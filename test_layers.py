@@ -2,6 +2,10 @@
 
 Run with `make test`. The NumPy version uses 64-bit floats, so it is the more
 accurate of the two, and small differences are rounding in the C++ version.
+
+The C++ model stores its matmul weights in 16 bits, so the NumPy version rounds them the
+same way for the layer check. The logits are also compared with full-precision weights,
+to show what that rounding costs.
 """
 
 import json
@@ -46,6 +50,16 @@ def load_weights():
     return weights
 
 
+def round_weights(w):
+    """The weights the C++ model uses: 16-bit for matmul, unchanged for the rest."""
+    rounded = dict(w)
+    for name, values in w.items():
+        if name.endswith((".c_attn.weight", ".c_proj.weight", ".c_fc.weight")):
+            rounded[name] = values.astype(np.float16).astype(np.float64)
+    rounded["output.weight"] = w["wte.weight"].astype(np.float16).astype(np.float64)
+    return rounded
+
+
 def layernorm(x, w, name):
     x = (x - x.mean(-1, keepdims=True)) / np.sqrt(x.var(-1, keepdims=True) + 1e-5)
     return x * w[name + ".weight"] + w[name + ".bias"]
@@ -83,7 +97,7 @@ def numpy_layers(tokens, w):
         yield f"block {i} mlp", x
     x = layernorm(x, w, "ln_f")
     yield "final layernorm", x
-    logits = w["wte.weight"] @ x[-1]
+    logits = w["output.weight"] @ x[-1]
     yield "logits", logits
     yield "logits (forward)", logits
 
@@ -96,7 +110,9 @@ def cpp_output(tokens, prompt_size):
 
 
 def main():
-    w = load_weights()
+    full = load_weights()
+    full["output.weight"] = full["wte.weight"]
+    w = round_weights(full)
     failed = 0
     for case, (tokens, prompt_size) in CASES.items():
         print(f"\n{case} ({len(tokens)} tokens)")
@@ -113,6 +129,10 @@ def main():
             print(f"  {name:<20}{diff.max():>10.1e}{np.abs(want).max():>11.1f}  {'ok' if ok else 'FAIL'}")
         if pos != cpp.size:
             sys.exit(f"dump_layers wrote {cpp.size} values, expected {pos}")
+
+        exact = dict(numpy_layers(tokens, full))["logits"]
+        same = "same" if got.argmax() == exact.argmax() else "DIFFERENT"
+        print(f"  16-bit rounding moves the logits by up to {np.abs(got - exact).max():.3f}, {same} top token")
     print(f"\n{failed} layers FAILED" if failed else "\nall layers match")
     sys.exit(1 if failed else 0)
 

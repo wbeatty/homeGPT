@@ -61,6 +61,7 @@ Time per token on an Apple M3, from `make bench`:
 | + KV cache | 31.9 ms | 32.8 ms |
 | + SIMD dot product | 11.7 ms | 12.9 ms |
 | + Threaded matmul | 6.3 ms | 8.0 ms |
+| + 16-bit weights | 3.7 ms | 4.6 ms |
 
 ![Time of each token, in the order generated](token_order.png)
 

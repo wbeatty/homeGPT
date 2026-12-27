@@ -19,15 +19,24 @@ struct Tensor {
     std::vector<size_t> shape;
 };
 
-// The c_attn, proj and fc weights are stored transposed, as [outputs, inputs], which
-// is what matmul needs. The file has them as [inputs, outputs].
+// 16-bit float: half the memory of a float, with about 3 digits of precision
+using half = _Float16;
+
+// A weight matrix for matmul, stored transposed as [outputs, inputs] in 16 bits.
+// matmul spends most of its time waiting for weights to arrive from memory, so making
+// them half the size makes it almost twice as fast.
+struct WeightMatrix {
+    std::vector<half> data;
+    std::vector<size_t> shape;
+};
+
 struct Block {
     Tensor ln_1_weight, ln_1_bias;
-    Tensor c_attn_weight, c_attn_bias;
-    Tensor attn_proj_weight, attn_proj_bias;
+    WeightMatrix c_attn_weight, attn_proj_weight;
+    Tensor c_attn_bias, attn_proj_bias;
     Tensor ln_2_weight, ln_2_bias;
-    Tensor mlp_fc_weight, mlp_fc_bias;
-    Tensor mlp_proj_weight, mlp_proj_bias;
+    WeightMatrix mlp_fc_weight, mlp_proj_weight;
+    Tensor mlp_fc_bias, mlp_proj_bias;
 };
 
 // The parts of a pass that get timed. Anything else (embedding, layernorm, adding
@@ -77,11 +86,9 @@ struct Model {
     size_t size;
 
     Tensor wte, wpe;
+    WeightMatrix output_weight;    // wte again in 16 bits, for the logits
     std::vector<Block> blocks;
     Tensor ln_f_weight, ln_f_bias;
-
-    // owns the transposed weights that the blocks point to
-    std::vector<std::vector<float>> transposed;
 
     Model() = default;
     Model(const Model&) = delete;
@@ -124,5 +131,5 @@ struct Model {
     // Each output is then the dot product of a row of a and a row of b_t. The outputs
     // are split over all the threads.
     // The caller allocates out, and it must not share memory with a or b_t.
-    static void matmul(const Tensor& a, const Tensor& b_t, Tensor& out);
+    static void matmul(const Tensor& a, const WeightMatrix& b_t, Tensor& out);
 };
