@@ -63,7 +63,21 @@ Time per token on an Apple M3, from `make bench`:
 | + Threaded matmul | 6.3 ms | 8.0 ms |
 | + 16-bit weights | 3.7 ms | 4.6 ms |
 
+### Time of each token
+
+Without a KV cache, every token takes longer than the last. With one, the time stays nearly flat.
+
 ![Time of each token, in the order generated](token_order.png)
+
+### Spread of token times
+
+![Histogram of time per token for each version, with the median and p99 marked](timings.png)
+
+### Where the time goes
+
+Each stage's share of a token's time in the latest version. The three `matmul` stages, including the logits, take most of it.
+
+![Share of time and histogram for each stage](stages.png)
 
 ## Thanks
 
